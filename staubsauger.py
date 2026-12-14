@@ -11,18 +11,23 @@ Configure per account in the bot's TOML file; the module stays idle without url 
     # active_member_limit = 5000      # largest chat .sbbackfill fetches participants of
     # passive_member_limit = 1000000  # largest chat whose received updates are reported
     # allowlist = [-1001234567890]    # chat ids that ignore both limits
+    # commands = true                 # look accounts up again when seenbook asks
+    # lookup_interval = 3             # seconds between two lookups
 
 Two limits: the active one covers anything that sends extra requests to Telegram (the
 backfill command). The passive one covers updates Telegram pushes to us anyway (messages,
 joins and leaves, typing, status). Passive collection never makes a request; avatars are the
 one exception and are rate limited separately.
+
+Lookups: when someone opens a person's page, seenbook asks over a command stream for the
+account's current profile. Each account is fetched at most once per 10 minutes, one at a time.
 """
 
 import asyncio
 from typing import Any, Dict, List, Optional
 
 import telethon as tg
-from telethon import types
+from telethon import functions, types
 
 from .. import command, module
 from .util.seenbook import (
@@ -34,11 +39,13 @@ from .util.seenbook import (
     now_ms,
     post_events,
 )
+from .util.seenbook_commands import Command, LookupGate, listen
 from .util.seenbook_telegram import (
     avatar_event,
     chat_context,
     crawl_seen,
     display_name,
+    lookup_seen,
     member_count,
     membership,
     message_seen,
@@ -55,6 +62,8 @@ PERSIST_SECONDS = 30
 MAX_AVATAR_WAITING = 500
 AVATAR_BACKPRESSURE = 1000
 MAX_KNOWN_AVATARS = 100_000
+MAX_LOOKUPS_WAITING = 200
+MAX_LOOKUP_RETRY_WAIT = 60
 
 
 class StaubsaugerModule(module.Module):
@@ -66,6 +75,8 @@ class StaubsaugerModule(module.Module):
     avatar_wanted: Dict[int, types.User]
     avatar_known: Dict[int, int]
     cfg: Dict[str, Any]
+    gate: LookupGate
+    lookups: "asyncio.Queue[Command]"
 
     async def on_load(self) -> None:
         self.db = self.bot.get_db("staubsauger")
@@ -75,6 +86,8 @@ class StaubsaugerModule(module.Module):
         self.avatar_wanted = {}
         self.avatar_known = {}
         self.cfg = {}
+        self.gate = LookupGate("telegram")
+        self.lookups = asyncio.Queue(MAX_LOOKUPS_WAITING)
 
     async def on_start(self, time_us: int) -> None:
         self.cfg = dict(self.bot.config.get("staubsauger", {}))
@@ -102,6 +115,13 @@ class StaubsaugerModule(module.Module):
         self.tasks = [loop.create_task(self._persist_loop())]
         if self.cfg.get("avatars", True):
             self.tasks.append(loop.create_task(self._avatar_loop()))
+        if self.cfg.get("commands", True):
+            self.tasks.append(
+                loop.create_task(
+                    listen(self.bot.http, settings, self._on_command, self.log)
+                )
+            )
+            self.tasks.append(loop.create_task(self._lookup_loop()))
         self.bot.client.add_event_handler(
             self.on_raw_name, tg.events.Raw(types.UpdateUserName)
         )
@@ -214,6 +234,69 @@ class StaubsaugerModule(module.Module):
             queue.enqueue(avatar_event(user, pid, data, now_ms()))
         self.remember_avatar(user_id, pid)
         await self.db.put(f"avatar.{user_id}", pid)
+
+    def _on_command(self, command: Command) -> None:
+        account = self.gate.admit(command, now_ms())
+        if account is None:
+            return
+        try:
+            self.lookups.put_nowait(account)
+        except asyncio.QueueFull:
+            self.log.debug(f"Too many lookups waiting; skipped {account['id']}")
+
+    async def _lookup_loop(self) -> None:
+        interval = float(self.cfg.get("lookup_interval", 3))
+        while True:
+            account = await self.lookups.get()
+            try:
+                await self._lookup(account)
+            except Exception as e:  # a failed lookup must not end the loop
+                self.log.warning(
+                    f"Looking up {account.get('id')} failed: {type(e).__name__}: {e}"
+                )
+            await asyncio.sleep(interval)
+
+    async def _resolve(self, account: Command) -> Any:
+        """Find an input peer for the account, from the session cache first."""
+        client = self.bot.client
+        try:
+            return await client.get_input_entity(int(account["id"]))
+        except (ValueError, TypeError):
+            name = account.get("username")
+            if not name:
+                return None
+            return await client.get_input_entity(str(name))
+
+    async def _lookup(self, account: Command, retry: bool = True) -> None:
+        queue = self.queue
+        if queue is None or not str(account["id"]).isdigit():
+            return
+        try:
+            peer = await self._resolve(account)
+            if peer is None:
+                self.log.debug(
+                    f"Cannot look up {account['id']}: not in the session cache"
+                )
+                return
+            full = await self.bot.client(functions.users.GetFullUserRequest(peer))
+        except tg.errors.FloodWaitError as e:
+            self.log.info(f"Telegram asked to wait {e.seconds}s before the next lookup")
+            await asyncio.sleep(e.seconds)
+            if retry and e.seconds <= MAX_LOOKUP_RETRY_WAIT:
+                await self._lookup(account, retry=False)
+            return
+        except (tg.errors.RPCError, ValueError) as e:
+            self.log.debug(f"Lookup of {account['id']} unavailable: {type(e).__name__}")
+            return
+        # A username may have moved to someone else since seenbook saw it.
+        wanted = int(account["id"])
+        user = next((u for u in full.users if u.id == wanted), None)
+        if not isinstance(user, types.User) or full.full_user.id != wanted:
+            self.log.debug(f"Lookup of {wanted} found a different account")
+            return
+        queue.enqueue(lookup_seen(user, full.full_user, now_ms()))
+        self.want_avatar(user)
+        await queue.flush()
 
     async def on_message(self, msg: tg.custom.Message) -> None:
         queue = self.queue

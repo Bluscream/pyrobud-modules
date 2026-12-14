@@ -2,7 +2,7 @@
 # and are not checked by it; pass the new paths explicitly:
 #   ruff format --check staubsauger.py util/seenbook*.py tests
 #   ruff check staubsauger.py util/seenbook*.py tests
-#   mypy util/seenbook.py util/seenbook_telegram.py tests
+#   mypy util/seenbook.py util/seenbook_telegram.py util/seenbook_commands.py tests
 #   pytest tests
 
 [tool.ruff]

@@ -230,6 +230,22 @@ def name_update(update: types.UpdateUserName, at: int) -> Event:
     }
 
 
+def lookup_seen(user: types.User, full: types.UserFull, at: int) -> Event:
+    """Map a fetched full profile, without counting it as a sighting."""
+    acc = account(user)
+    acc["bio"] = full.about or None
+    status = status_name(user.status)
+    if status is not None:
+        acc["status"] = status
+    return {
+        "id": f"l:{user.id}:{at}",
+        "type": "account_seen",
+        "at": at,
+        "account": acc,
+        "sighting": False,
+    }
+
+
 def avatar_event(user: types.User, photo: int, data: bytes, at: int) -> Event:
     """Map downloaded small profile photo bytes. Telegram has no public CDN, so the bytes travel inline."""
     return {

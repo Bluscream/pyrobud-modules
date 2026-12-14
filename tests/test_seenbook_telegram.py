@@ -170,3 +170,21 @@ def test_name_update_and_avatar() -> None:
         "dataBase64": base64.b64encode(b"\xff\xd8jpeg").decode(),
     }
     assert avatar["id"] == f"av:42:{PHOTO}"
+
+
+def test_lookup_seen_carries_bio_and_status_without_sighting() -> None:
+    full = types.UserFull(
+        id=42,
+        settings=types.PeerSettings(),
+        notify_settings=types.PeerNotifySettings(),
+        common_chats_count=0,
+        about="hello",
+    )
+    u = user(status=types.UserStatusRecently())
+    e = m.lookup_seen(u, full, AT)
+    assert e["sighting"] is False
+    assert e["account"]["bio"] == "hello"
+    assert e["account"]["status"] == "recently"
+    assert e["id"] == f"l:42:{AT}"
+    full.about = None
+    assert m.lookup_seen(user(), full, AT)["account"]["bio"] is None
