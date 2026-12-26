@@ -8,6 +8,7 @@ import hashlib
 import json
 import re
 from collections.abc import Container, Iterable, Mapping
+from http import HTTPStatus
 from urllib.parse import quote
 
 OTP_REQUIRED = "ERROR_AUTH_REQUIRES_OTP"
@@ -90,6 +91,8 @@ def hash_password(email: str, password: str) -> str:
 
 def parse_response(status: int, body: bytes) -> dict[str, object]:
     """Decode an API answer, or raise ValueError when it is not a JSON object."""
+    if status == HTTPStatus.NO_CONTENT:  # How the site confirms a redeemed badge.
+        return {}
     try:
         data = json.loads(body)
     except ValueError:

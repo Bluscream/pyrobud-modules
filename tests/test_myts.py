@@ -124,3 +124,7 @@ def test_formatting_that_changes_the_password_is_noticed() -> None:
     assert has_text_formatting([email, bold])
     assert not has_text_formatting([email])
     assert not has_text_formatting(None)
+
+
+def test_empty_success_answer_is_not_an_error() -> None:
+    assert parse_response(204, b"") == {}
