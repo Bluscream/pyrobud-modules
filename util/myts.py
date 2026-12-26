@@ -3,10 +3,63 @@
 from __future__ import annotations
 
 import base64
+import difflib
 import hashlib
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Container, Iterable, Mapping
+from urllib.parse import quote
+
+OTP_REQUIRED = "ERROR_AUTH_REQUIRES_OTP"
+SETCREDS_NAMES = ("mysts_setcreds", "myts_setcreds")
+# Entities Telegram adds by itself or that leave the text as typed.
+HARMLESS_ENTITIES = {
+    f"MessageEntity{name}"
+    for name in (
+        "BankCard",
+        "BotCommand",
+        "Cashtag",
+        "Code",
+        "Email",
+        "Hashtag",
+        "Mention",
+        "Phone",
+        "Pre",
+        "Url",
+    )
+}
+
+
+class LoginError(ValueError):
+    """The site rejected the login."""
+
+    def __init__(self, reason: object) -> None:
+        super().__init__(f"myTeamspeak login failed: `{reason}`")
+        self.needs_otp = reason == OTP_REQUIRED
+
+
+def has_text_formatting(entities: Iterable[object] | None) -> bool:
+    """Tell whether Telegram removed characters such as ** to format the text."""
+    return any(
+        type(entity).__name__ not in HARMLESS_ENTITIES for entity in entities or ()
+    )
+
+
+def is_mistyped_setcreds(text: str, prefix: str, commands: Container[str]) -> bool:
+    """Tell whether an unknown command was meant to be setcreds with credentials."""
+    words = text.split()
+    if len(words) < 3 or not words[0].startswith(prefix):
+        return False
+    name = words[0].removeprefix(prefix)
+    return name not in commands and bool(
+        difflib.get_close_matches(name.lower(), SETCREDS_NAMES, n=1, cutoff=0.75)
+    )
+
+
+def split_otp(text: str) -> tuple[str, str | None]:
+    """Split "<code> <6 digits>" into the code and the 2FA code."""
+    match = re.fullmatch(r"\s*(\S+)\s+([0-9]{6})\s*", text)
+    return (match[1], match[2]) if match else (text, None)
 
 
 def pick_code(text: str) -> str:
@@ -47,10 +100,31 @@ def parse_response(status: int, body: bytes) -> dict[str, object]:
 
 
 def session_id(response: Mapping[str, object]) -> str:
-    """Return the session of a login response, or raise ValueError with the reason."""
+    """Return the session of a login response, or raise LoginError with the reason."""
     data = response.get("data")
     session = data.get("sessionId") if isinstance(data, Mapping) else None
     if isinstance(session, str) and session:
         return session
     reason = response.get("error") or response.get("message") or "no session returned"
-    raise ValueError(f"myTeamspeak login failed: `{reason}`")
+    raise LoginError(reason)
+
+
+def renewal_from(response: Mapping[str, object]) -> dict[str, object] | None:
+    """Return what replaces the 2FA code at the next login, if the account uses 2FA."""
+    data = response.get("data")
+    info = (
+        data.get("alternativeLoginInformation") if isinstance(data, Mapping) else None
+    )
+    if not isinstance(info, Mapping) or not info.get("otpRenewalToken"):
+        return None
+    return {key: info.get(key) for key in ("otpRenewalToken", "deviceId")}
+
+
+def badge_path(response: Mapping[str, object], code: str) -> str:
+    """Return the redeem path a login response names, or the last known one."""
+    resources = response.get("resources")
+    link = resources.get("redeem-badge") if isinstance(resources, Mapping) else None
+    uri = link.get("uri") if isinstance(link, Mapping) else None
+    if not (isinstance(uri, str) and uri.startswith("/") and "{badgeCode}" in uri):
+        uri = "/badges/{badgeCode}"
+    return "/api" + uri.replace("{badgeCode}", quote(code, safe=""))

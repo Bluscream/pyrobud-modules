@@ -1,8 +1,40 @@
 import contextlib, http.client, json
+from typing import Any, Optional
+
+import telethon as tg
 
 from pyrobud import command, module, util
 
-from .util.myts import hash_password, parse_response, pick_code, session_id
+from .util.myts import (
+    LoginError,
+    badge_path,
+    has_text_formatting,
+    hash_password,
+    is_mistyped_setcreds,
+    parse_response,
+    pick_code,
+    renewal_from,
+    session_id,
+    split_otp,
+)
+
+HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:131.0) Gecko/20100101 Firefox/131.0',
+    'Accept': 'application/json, text/plain, */*',
+    'Accept-Language': 'en-US,en;q=0.5',
+    'Accept-Encoding': '',
+    'Content-Type': 'application/json',
+    'Origin': 'https://www.myteamspeak.com',
+    'DNT': '1',
+    'Sec-GPC': '1',
+    'Connection': 'keep-alive',
+    'Sec-Fetch-Dest': 'empty',
+    'Sec-Fetch-Mode': 'cors',
+    'Sec-Fetch-Site': 'same-origin',
+    'Pragma': 'no-cache',
+    'Cache-Control': 'no-cache',
+}
+SETCREDS_USAGE = "`.mysts_setcreds <email> <password>` in Saved Messages"
 
 
 class myTeamspeak(module.Module):
@@ -13,99 +45,117 @@ class myTeamspeak(module.Module):
 
     async def on_load(self) -> None:
         self.db = self.bot.get_db("myteamspeak")
+        await self._drop_plain_password()
 
-    async def _get_login(self) -> dict:
-        email = await self.db.get("email", None)
+    async def _drop_plain_password(self) -> None:
+        """Replace a password saved by an older version with its hash."""
         password = await self.db.get("password", None)
-        if not email or not password:
-            raise ValueError("myTeamspeak credentials not set. Use `.mysts_setcreds <email> <password>` to configure them.")
-        return {"email": email, "password": hash_password(email, password)}
+        if password is None:
+            return
+        email = await self.db.get("email", None)
+        if email and password:
+            await self.db.put("hash", hash_password(email, password))
+        # LevelDB keeps deleted values on disk until a compaction merges the deletion into the
+        # file holding the value, so write the value out first. Without an explicit range,
+        # plyvel only flushes memory and merges nothing.
+        root = self.bot._db._db
+        if root is not None:
+            await util.run_sync(root.compact_range, start=b"\x00", stop=b"\xff")
+        await self.db.delete("password")
+        if root is not None:
+            await util.run_sync(root.compact_range, start=b"\x00", stop=b"\xff")
+        self.log.info("Replaced the stored password with its hash")
 
-    @command.desc("Set myTeamspeak login credentials (stored in bot DB, not in code)")
+    async def _get_login(self, otp: Optional[str]) -> dict[str, Any]:
+        email = await self.db.get("email", None)
+        password = await self.db.get("hash", None)
+        if not email or not password:
+            raise ValueError(f"myTeamspeak credentials not set. Use {SETCREDS_USAGE}.")
+        login = {"email": email, "password": password}
+        if otp:
+            login["otp"] = otp
+        else:
+            login.update(await self.db.get("renewal", None) or {})
+        return login
+
+    async def _login(self, code: str, otp: Optional[str]) -> dict[str, Any]:
+        """Log in and return the response. Never log it: it holds the session and the account's encryption key."""
+        login = await self._get_login(otp)
+        status, response = await util.run_sync(self._post, '/api/login', body=login)
+        try:
+            session_id(response)
+        except LoginError as ex:
+            # A rejected renewal token is useless; without it the site asks for a new code.
+            await self.db.delete("renewal")
+            if ex.needs_otp or "otpRenewalToken" in login:
+                raise ValueError(f"myTeamspeak needs a 2FA code. Send `.redeem {code} <6-digit code>`.") from ex
+            raise
+        renewal = renewal_from(response)
+        if renewal:
+            await self.db.put("renewal", renewal)
+        return response
+
+    def _post(self, path: str, session: Optional[str] = None, body: Optional[dict] = None) -> tuple[int, dict[str, Any]]:
+        """Send one API request; blocks, so call it through util.run_sync."""
+        headers = {**HEADERS, 'Referer': f'https://www.myteamspeak.com{path}'}
+        if session:
+            headers['Authorization'] = f'Bearer {session}'
+        with contextlib.closing(http.client.HTTPSConnection('www.myteamspeak.com', timeout=15)) as conn:
+            conn.request('POST', path, None if body is None else json.dumps(body), headers)
+            response = conn.getresponse()
+            return response.status, parse_response(response.status, response.read())
+
+    async def on_message(self, event: tg.events.NewMessage.Event) -> None:
+        """Delete a mistyped setcreds command, which would leave the password in the chat."""
+        if event.out and is_mistyped_setcreds(event.raw_text, self.bot.prefix, self.bot.commands):
+            await event.delete()
+            await self._notify(f"I deleted a mistyped command because it seemed to contain your password. Use {SETCREDS_USAGE}.")
+
+    async def _notify(self, text: str) -> None:
+        await self.bot.client.send_message("me", text)
+
+    @command.desc("Set myTeamspeak login credentials (Saved Messages only, stores just the password hash)")
+    @command.alias("myts_setcreds")
     @command.usage("<email> <password>", optional=False)
-    async def cmd_mysts_setcreds(self, ctx: command.Context) -> str:
-        parts = ctx.input.strip().split(None, 1)
+    async def cmd_mysts_setcreds(self, ctx: command.Context) -> None:
+        await ctx.msg.delete()
+        if ctx.msg.chat_id != self.bot.uid:
+            await self._notify(f"Credentials not saved: others in that chat may have seen your password, so consider changing it. Use {SETCREDS_USAGE}.")
+            return
+        parts = ctx.plain_input.strip().split(None, 1)
         if len(parts) != 2:
-            return "Usage: `.mysts_setcreds <email> <password>`"
+            await self._notify(f"Usage: {SETCREDS_USAGE}")
+            return
+        if has_text_formatting(ctx.msg.entities):
+            await self._notify("Credentials not saved: Telegram turned part of the password into formatting. Put `backticks` around the password.")
+            return
         email, password = parts
         await self.db.put("email", email)
-        await self.db.put("password", password)
-        return f"✅ Credentials saved for `{email}`."
+        await self.db.put("hash", hash_password(email, password))
+        await self.db.delete("renewal")
+        await self._notify(f"✅ Credentials saved for `{email}`.")
 
     @command.desc("Show the currently configured myTeamspeak email (password hidden)")
+    @command.alias("myts_creds")
     async def cmd_mysts_creds(self, ctx: command.Context) -> str:
         email = await self.db.get("email", None)
         if not email:
-            return "No credentials set. Use `.mysts_setcreds <email> <password>`."
+            return f"No credentials set. Use {SETCREDS_USAGE}."
         return f"Configured email: `{email}` (password hidden)"
-
-    def redeem_ts_badge(self, code: str, login: dict) -> tuple[int, dict]:
-        """Log in and redeem; blocks, so call it through util.run_sync."""
-        with contextlib.closing(http.client.HTTPSConnection('www.myteamspeak.com', timeout=15)) as conn:
-            return self._redeem(conn, code, login)
-
-    def _redeem(self, conn: http.client.HTTPSConnection, code: str, login: dict) -> tuple[int, dict]:
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:131.0) Gecko/20100101 Firefox/131.0',
-            'Accept': 'application/json, text/plain, */*',
-            'Accept-Language': 'en-US,en;q=0.5',
-            'Accept-Encoding': '',
-            'Content-Type': 'application/json',
-            'Origin': 'https://www.myteamspeak.com',
-            'DNT': '1',
-            'Sec-GPC': '1',
-            'Connection': 'keep-alive',
-            'Referer': 'https://www.myteamspeak.com/api/login',
-            'Sec-Fetch-Dest': 'empty',
-            'Sec-Fetch-Mode': 'cors',
-            'Sec-Fetch-Site': 'same-origin',
-            'Pragma': 'no-cache',
-            'Cache-Control': 'no-cache',
-            'TE': 'trailers',
-        }
-
-        conn.request('POST', '/api/login', json.dumps(login), headers)
-        response = conn.getresponse()
-        # Never log this response: it holds the session and the account's encryption key.
-        sessionId = session_id(parse_response(response.status, response.read()))
-
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:131.0) Gecko/20100101 Firefox/131.0',
-            'Accept': 'application/json, text/plain, */*',
-            'Accept-Language': 'en-US,en;q=0.5',
-            'Accept-Encoding': '',
-            'Authorization': f'Bearer {sessionId}',
-            'Content-type': 'application/json',
-            'Content-Length': '0',
-            'Origin': 'https://www.myteamspeak.com',
-            'DNT': '1',
-            'Sec-GPC': '1',
-            'Connection': 'keep-alive',
-            'Referer': f'https://www.myteamspeak.com/api/badges/{code}',
-            'Sec-Fetch-Dest': 'empty',
-            'Sec-Fetch-Mode': 'cors',
-            'Sec-Fetch-Site': 'same-origin',
-            'Priority': 'u=0',
-            'Pragma': 'no-cache',
-            'Cache-Control': 'no-cache',
-        }
-        conn.request('POST', f"/api/badges/{code}", headers=headers)
-        response = conn.getresponse()
-        return response.status, parse_response(response.status, response.read())
 
     @command.desc("Redeem myts badge")
     @command.alias("tsredeem")
-    @command.usage("code", optional=False, reply=True)
+    @command.usage("<code> [2FA code]", optional=False, reply=True)
     async def cmd_redeem(self, ctx: command.Context) -> str:
         status = None
         data = {}
         code = None
         try:
             await ctx.respond("Processing...")
-            if not ctx.input: return "No input provided :("
-            code = pick_code(ctx.plain_input)
-            login = await self._get_login()
-            status, data = await util.run_sync(self.redeem_ts_badge, code, login)
+            text, otp = split_otp(ctx.plain_input)
+            code = pick_code(text)
+            login = await self._login(code, otp)
+            status, data = await util.run_sync(self._post, badge_path(login, code), session=session_id(login))
             if data.get('code', status) != 200:
                 raise Exception("")
             return f"Successfully redeemed `{code}`: {data.get('message') or 'OK'}"
