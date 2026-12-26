@@ -1,8 +1,8 @@
-import http.client, json, re
+import contextlib, http.client, json
 
 from pyrobud import command, module, util
 
-from .util.myts import hash_password, session_id
+from .util.myts import hash_password, parse_response, pick_code, session_id
 
 
 class myTeamspeak(module.Module):
@@ -39,9 +39,12 @@ class myTeamspeak(module.Module):
             return "No credentials set. Use `.mysts_setcreds <email> <password>`."
         return f"Configured email: `{email}` (password hidden)"
 
-    def redeem_ts_badge(self, code: str, login: dict):
-        print(f"Redeeming myTS badge: {code}")
-        conn = http.client.HTTPSConnection('www.myteamspeak.com')
+    def redeem_ts_badge(self, code: str, login: dict) -> tuple[int, dict]:
+        """Log in and redeem; blocks, so call it through util.run_sync."""
+        with contextlib.closing(http.client.HTTPSConnection('www.myteamspeak.com', timeout=15)) as conn:
+            return self._redeem(conn, code, login)
+
+    def _redeem(self, conn: http.client.HTTPSConnection, code: str, login: dict) -> tuple[int, dict]:
         headers = {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:131.0) Gecko/20100101 Firefox/131.0',
             'Accept': 'application/json, text/plain, */*',
@@ -63,9 +66,8 @@ class myTeamspeak(module.Module):
 
         conn.request('POST', '/api/login', json.dumps(login), headers)
         response = conn.getresponse()
-        text = response.read().decode("utf-8")
         # Never log this response: it holds the session and the account's encryption key.
-        sessionId = session_id(json.loads(text))
+        sessionId = session_id(parse_response(response.status, response.read()))
 
         headers = {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:131.0) Gecko/20100101 Firefox/131.0',
@@ -89,37 +91,29 @@ class myTeamspeak(module.Module):
         }
         conn.request('POST', f"/api/badges/{code}", headers=headers)
         response = conn.getresponse()
-        return response
+        return response.status, parse_response(response.status, response.read())
 
     @command.desc("Redeem myts badge")
     @command.alias("tsredeem")
     @command.usage("code", optional=False, reply=True)
     async def cmd_redeem(self, ctx: command.Context) -> str:
-        response = None
+        status = None
         data = {}
         code = None
         try:
             await ctx.respond("Processing...")
             if not ctx.input: return "No input provided :("
-            codes = re.findall(r"[A-Z0-9]{5,30}", ctx.input, re.MULTILINE)
-            if len(codes) > 1:
-                codestr = '\n'.join([f'`.redeem {m.group()}`' for m in codes])
-                return f"Found too many possible codes:\n\n{codestr}"
-            code = codes[0]
+            code = pick_code(ctx.plain_input)
             login = await self._get_login()
-            response = self.redeem_ts_badge(code, login)
-
-            text = response.read().decode("utf-8")
-            data = json.loads(text)
-            print(data)
-            if data['code'] != 200:
+            status, data = await util.run_sync(self.redeem_ts_badge, code, login)
+            if data.get('code', status) != 200:
                 raise Exception("")
-            return f"Successfully redeemed `{code}`: {data['message']}"
+            return f"Successfully redeemed `{code}`: {data.get('message') or 'OK'}"
         except ValueError as ex:
             return str(ex)
         except Exception as ex:
             msg = f"Failed to redeem `{code}`\n\n``` {getattr(ex, 'message', str(ex))}"
-            if response is not None: msg += f" {response.status}"
+            if status is not None: msg += f" {status}"
             for k in ['message', 'error']:
                 if k in data: msg += f" - {data[k]} "
             return f"{msg}\n```"

@@ -4,7 +4,28 @@ from __future__ import annotations
 
 import pytest
 
-from util.myts import hash_password, session_id
+from util.myts import hash_password, parse_response, pick_code, session_id
+
+
+def test_pick_code_finds_the_only_code_even_if_repeated() -> None:
+    assert pick_code("use THANKYOU25 now: THANKYOU25") == "THANKYOU25"
+
+
+def test_pick_code_lists_every_candidate() -> None:
+    with pytest.raises(ValueError, match=r"(?s)redeem FIRST1.*redeem SECOND2"):
+        pick_code("FIRST1 or SECOND2")
+
+
+@pytest.mark.parametrize("text", ["q.q", "TS-BADGE-2026", "A" * 35])
+def test_pick_code_never_picks_part_of_a_word(text: str) -> None:
+    with pytest.raises(ValueError, match="No badge code"):
+        pick_code(text)
+
+
+@pytest.mark.parametrize("body", [b"", b"<html>blocked</html>", b"[]", b"\xff"])
+def test_answers_that_are_not_json_objects_name_the_status(body: bytes) -> None:
+    with pytest.raises(ValueError, match="HTTP 503"):
+        parse_response(503, body)
 
 
 @pytest.mark.parametrize(
