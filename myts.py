@@ -156,6 +156,8 @@ class myTeamspeak(module.Module):
             code = pick_code(text)
             login = await self._login(code, otp)
             status, data = await util.run_sync(self._post, badge_path(login, code), session=session_id(login))
+            if data.get('error') == "ERROR_BADGE_ALREADY_PRESENT":
+                return f"You already have the badge from `{code}`. If TeamSpeak doesn't show it, restart the client."
             if data.get('code', status) not in (200, 204):
                 raise Exception("")
             return f"Successfully redeemed `{code}`: {data.get('message') or 'OK'}"
