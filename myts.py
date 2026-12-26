@@ -2,6 +2,8 @@ import http.client, json, re
 
 from pyrobud import command, module, util
 
+from .util.myts import hash_password, session_id
+
 
 class myTeamspeak(module.Module):
     name = "myTeamspeak"
@@ -17,7 +19,7 @@ class myTeamspeak(module.Module):
         password = await self.db.get("password", None)
         if not email or not password:
             raise ValueError("myTeamspeak credentials not set. Use `.mysts_setcreds <email> <password>` to configure them.")
-        return {"email": email, "password": password}
+        return {"email": email, "password": hash_password(email, password)}
 
     @command.desc("Set myTeamspeak login credentials (stored in bot DB, not in code)")
     @command.usage("<email> <password>", optional=False)
@@ -62,9 +64,8 @@ class myTeamspeak(module.Module):
         conn.request('POST', '/api/login', json.dumps(login), headers)
         response = conn.getresponse()
         text = response.read().decode("utf-8")
-        data = json.loads(text)
-        print(data)
-        sessionId = data["data"]["sessionId"]
+        # Never log this response: it holds the session and the account's encryption key.
+        sessionId = session_id(json.loads(text))
 
         headers = {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:131.0) Gecko/20100101 Firefox/131.0',
